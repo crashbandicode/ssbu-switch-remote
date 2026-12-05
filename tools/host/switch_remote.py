@@ -39,7 +39,8 @@ from connection_config import connection_setting
 
 DEFAULT_PORT = 47130
 DEFAULT_TOKEN_FILE = Path.home() / '.config' / 'switch-remote' / 'token'
-DEFAULT_CAPD = f'/run/user/{os.getuid()}/switch-remote-capd.sock'
+get_uid = getattr(os, 'getuid', None)
+DEFAULT_CAPD = f'/run/user/{get_uid()}/switch-remote-capd.sock' if get_uid is not None else None
 STICK_MAX = 32767
 # Eden's button names, in macro-bit order (Eden src/yuzu/macro_file.cpp:323-331).
 BUTTONS = ['a', 'b', 'x', 'y', 'lstick', 'rstick', 'l', 'r', 'zl', 'zr', 'plus', 'minus', 'left', 'up',
@@ -258,6 +259,8 @@ class SwitchClient:
             except (OSError, obsws.ObsError) as e:
                 self.obs = None
                 raise SwitchError('capture_failed', f'obs: {getattr(e, "code", type(e).__name__)}') from e
+        if DEFAULT_CAPD is None:
+            raise SwitchError('capture_unavailable', 'a configured OBS source is required on Windows')
         import capd
         try:
             reply = capd.call(self.capd_socket, method, params)

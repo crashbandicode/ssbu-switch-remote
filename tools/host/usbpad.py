@@ -21,16 +21,21 @@ and CAPTURE stay refused as plain buttons; only the sequences press HOME. While 
 every 300 ms; the firmware goes neutral after 1 s without a line, so a crashed host releases the pad.
 
   usb:///dev/serial/by-id/usb-1a86_..._-if00      (or usb://ttyACM0 for /dev/ttyACM0)
+  usb://COM12                                    (Windows; requires pyserial)
 """
 import os
+import re
 import select
 import socket
 import tempfile
-import termios
 import threading
 import time
-import tty
 from pathlib import Path
+
+WINDOWS = os.name == 'nt'
+if not WINDOWS:
+    import termios
+    import tty
 
 from sequences import LAUNCH_QUIET_MS, HomeSequences
 from switch_remote import Connection, SwitchClient, SwitchError, parse_kv, read_token, trigger_value
@@ -46,6 +51,10 @@ TAP_MS = 100
 
 def device_path(spec):
     spec = spec[len('usb://'):] if spec.startswith('usb://') else spec
+    if WINDOWS:
+        if not re.fullmatch(r'COM[1-9][0-9]*', spec, re.IGNORECASE):
+            raise ValueError('the Windows USB pad needs an explicit COM port, for example COM12')
+        return spec.upper()
     return spec if spec.startswith('/') else '/dev/' + spec
 
 
@@ -80,6 +89,44 @@ class FdSock:
         os.close(self.fd)
 
 
+class ComSock:
+    """Adapt pyserial's exclusive Win32 COM handle to the shared line protocol."""
+
+    def __init__(self, path, baud, timeout):
+        try:
+            import serial
+        except ImportError as e:
+            raise SwitchError('serial_unavailable', 'install pyserial in the Windows controller environment') from e
+        self.write_timeout = serial.SerialTimeoutException
+        self.port = serial.Serial(port=None, baudrate=baud, timeout=timeout, write_timeout=timeout,
+                                  bytesize=8, parity='N', stopbits=1)
+        # These are the board's reset/boot lines. Configure them before opening.
+        self.port.dtr = self.port.rts = False
+        self.port.port = path
+        self.port.open()
+
+    def sendall(self, data):
+        try:
+            if self.port.write(data) != len(data):
+                raise socket.timeout('serial write did not complete')
+        except self.write_timeout as e:
+            raise socket.timeout('serial write timed out') from e
+
+    def recv(self, n):
+        # A COM read waits for its requested length. Block for one byte,
+        # then drain only the bytes already available.
+        first = self.port.read(1)
+        if not first:
+            raise socket.timeout('no reply from the pad')
+        return first + self.port.read(min(n - 1, self.port.in_waiting))
+
+    def settimeout(self, t):
+        self.port.timeout = self.port.write_timeout = t
+
+    def close(self):
+        self.port.close()
+
+
 class SerialConnection(Connection):
     """Connection over the board's UART: raw 8N1 at 921,600 baud. Boot noise (ROM banner) is skipped."""
 
@@ -87,8 +134,7 @@ class SerialConnection(Connection):
         super().__init__(path, 0, SERIAL_TOKEN, timeout)
         self.path, self.baud = path, baud
 
-    def open(self):
-        self.close()
+    def _open_posix(self):
         fd = os.open(self.path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         try:
             tty.setraw(fd)
@@ -100,7 +146,12 @@ class SerialConnection(Connection):
             termios.tcsetattr(fd, termios.TCSANOW, attrs)
         except termios.error:
             pass  # a pty in tests
-        self.sock, self.buf = FdSock(fd, self.timeout), b''
+        return FdSock(fd, self.timeout)
+
+    def open(self):
+        self.close()
+        self.sock = ComSock(self.path, self.baud, self.timeout) if WINDOWS else self._open_posix()
+        self.buf = b''
         # The board may have just reset: retry AUTH for a few seconds, skipping non-protocol lines.
         deadline = time.monotonic() + max(self.timeout, 3.0)
         self.sock.settimeout(0.5)
@@ -206,6 +257,8 @@ class UsbClient(HomeSequences, SwitchClient):
     def scene_status(self):
         if self.scene is not None:
             return self.scene.status()
+        if WINDOWS:
+            return {'gate': 'no_scene_receiver', 'allowed': False}
         import scened
         return scened.query()
 
